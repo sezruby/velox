@@ -67,6 +67,7 @@ OrderBy::OrderBy(
       pool(),
       &nonReclaimableSection_,
       driverCtx->prefixSortConfig(),
+      driverCtx->queryConfig().orderByStableSortEnabled(),
       spillConfig_.has_value() ? &(spillConfig_.value()) : nullptr,
       spillStats_.get());
 }

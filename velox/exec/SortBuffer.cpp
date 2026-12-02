@@ -18,8 +18,34 @@
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Spiller.h"
+#include "velox/external/timsort/TimSort.hpp"
 
 namespace facebook::velox::exec {
+
+namespace {
+// Returns 'sortCompareFlags', then the flags of the input position if
+// 'stableSort' is true.
+std::vector<CompareFlags> withInputPositionKey(
+    const std::vector<CompareFlags>& sortCompareFlags,
+    bool stableSort) {
+  if (!stableSort) {
+    return sortCompareFlags;
+  }
+  auto compareFlags = sortCompareFlags;
+  compareFlags.push_back(
+      {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue});
+  return compareFlags;
+}
+
+// Returns a name for the input position column that 'input' doesn't use.
+std::string inputPositionColumnName(const RowTypePtr& input) {
+  std::string name{"$input_position"};
+  while (input->containsChild(name)) {
+    name.append("_");
+  }
+  return name;
+}
+} // namespace
 
 SortBuffer::SortBuffer(
     const RowTypePtr& input,
@@ -28,19 +54,21 @@ SortBuffer::SortBuffer(
     velox::memory::MemoryPool* pool,
     tsan_atomic<bool>* nonReclaimableSection,
     common::PrefixSortConfig prefixSortConfig,
+    bool stableSort,
     const common::SpillConfig* spillConfig,
     exec::SpillStats* spillStats)
     : input_(input),
-      sortCompareFlags_(sortCompareFlags),
+      stableSort_(stableSort),
+      sortCompareFlags_(withInputPositionKey(sortCompareFlags, stableSort)),
       pool_(pool),
       nonReclaimableSection_(nonReclaimableSection),
       prefixSortConfig_(prefixSortConfig),
       spillConfig_(spillConfig),
       spillStats_(spillStats),
       sortedRows_(0, memory::StlAllocator<char*>(*pool)) {
-  VELOX_CHECK_GE(input_->children().size(), sortCompareFlags_.size());
-  VELOX_CHECK_GT(sortCompareFlags_.size(), 0);
-  VELOX_CHECK_EQ(sortColumnIndices.size(), sortCompareFlags_.size());
+  VELOX_CHECK_GE(input_->children().size(), sortCompareFlags.size());
+  VELOX_CHECK_GT(sortCompareFlags.size(), 0);
+  VELOX_CHECK_EQ(sortColumnIndices.size(), sortCompareFlags.size());
   VELOX_CHECK_NOT_NULL(nonReclaimableSection_);
 
   std::vector<TypePtr> sortedColumnTypes;
@@ -60,6 +88,12 @@ SortBuffer::SortBuffer(
         input_->childAt(sortColumnIndices.at(i)));
     sortedSpillColumnNames.emplace_back(input->nameOf(sortColumnIndices.at(i)));
     sortedChannelSet.emplace(sortColumnIndices.at(i));
+  }
+  // The input position, which isn't output.
+  if (stableSort_) {
+    sortedColumnTypes.emplace_back(BIGINT());
+    sortedSpillColumnTypes.emplace_back(BIGINT());
+    sortedSpillColumnNames.emplace_back(inputPositionColumnName(input_));
   }
   // Non-sorted key columns.
   for (column_index_t i = 0, nonSortedIndex = sortCompareFlags_.size();
@@ -112,6 +146,18 @@ void SortBuffer::addInput(const VectorPtr& input) {
         decoded,
         folly::Range(rows.data(), input->size()),
         columnProjection.inputChannel);
+  }
+  if (stableSort_) {
+    auto inputPositions =
+        BaseVector::create<FlatVector<int64_t>>(BIGINT(), input->size(), pool_);
+    for (vector_size_t row = 0; row < input->size(); ++row) {
+      inputPositions->set(row, numInputRows_ + row);
+    }
+    DecodedVector decoded(*inputPositions, allRows);
+    data_->store(
+        decoded,
+        folly::Range(rows.data(), input->size()),
+        sortCompareFlags_.size() - 1);
   }
   numInputRows_ += allRows.size();
 }
@@ -177,6 +223,15 @@ void SortBuffer::noMoreInput() {
       addThreadLocalRuntimeStat(
           kNumPresortedRows,
           RuntimeCounter(numInputRows_, RuntimeCounter::Unit::kNone));
+    } else if (stableSort_) {
+      // Timsort merges runs of rows that are already in order, so input where
+      // most rows tie takes about one pass.
+      gfx::timsort(
+          sortedRows_.begin(),
+          sortedRows_.end(),
+          [&](const char* left, const char* right) {
+            return data_->compareRows(left, right, sortCompareFlags_) < 0;
+          });
     } else {
       PrefixSort::sort(
           data_.get(),
@@ -371,11 +426,15 @@ void SortBuffer::ensureSortFits() {
     return;
   }
 
-  // The memory for std::vector sorted rows and prefix sort required buffer.
-  const auto sortBufferToReserve =
-      numInputRows_ * sizeof(char*) +
-      PrefixSort::maxRequiredBytes(
-          data_.get(), sortCompareFlags_, prefixSortConfig_, pool_);
+  // The memory for std::vector sorted rows and the buffer of the sort. Timsort,
+  // used for a stable sort, merges through a buffer of up to half the row
+  // pointers. It isn't allocated from 'pool_', but is reserved to make room
+  // for it.
+  const auto sortBufferToReserve = numInputRows_ * sizeof(char*) +
+      (stableSort_
+           ? numInputRows_ / 2 * sizeof(char*)
+           : PrefixSort::maxRequiredBytes(
+                 data_.get(), sortCompareFlags_, prefixSortConfig_, pool_));
   {
     memory::ReclaimableSectionGuard guard(nonReclaimableSection_);
     if (pool_->maybeReserve(sortBufferToReserve)) {

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <re2/re2.h>
+#include <numeric>
 
 #include <fmt/format.h>
 #include "folly/synchronization/EventCount.h"
@@ -522,6 +523,76 @@ TEST_F(OrderByTest, spill) {
       planStats.customCount(Operator::kSpillWrites),
       planStats.customCount(Operator::kSpillWriteTime));
   OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+}
+
+TEST_F(OrderByTest, stableSort) {
+  // 'c0' has few distinct values, so most rows tie on it. 'c1' is the input
+  // position, which shows the order of the tied rows.
+  constexpr vector_size_t kNumRows{4'000};
+  constexpr vector_size_t kBatchSize{1'000};
+  const auto input = makeRowVector(
+      {"c0", "c1"},
+      {makeFlatVector<int32_t>(
+           kNumRows, [](auto row) { return row % 3; }, nullEvery(7)),
+       makeFlatVector<int64_t>(kNumRows, [](auto row) { return row; })});
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
+    batches.push_back(
+        std::static_pointer_cast<RowVector>(input->slice(offset, kBatchSize)));
+  }
+  core::PlanNodeId orderByNodeId;
+  const auto plan = PlanBuilder()
+                        .values(batches)
+                        .orderBy({"c0 ASC NULLS FIRST"}, false)
+                        .capturePlanNodeId(orderByNodeId)
+                        .planNode();
+
+  std::vector<vector_size_t> expectedOrder(kNumRows);
+  std::iota(expectedOrder.begin(), expectedOrder.end(), 0);
+  const auto& keys = input->childAt(0);
+  std::stable_sort(
+      expectedOrder.begin(),
+      expectedOrder.end(),
+      [&](vector_size_t left, vector_size_t right) {
+        return keys->compare(
+                       keys.get(),
+                       left,
+                       right,
+                       {true,
+                        true,
+                        false,
+                        CompareFlags::NullHandlingMode::kNullAsValue})
+                   .value() < 0;
+      });
+  const auto expected = wrapInDictionary(makeIndices(expectedOrder), input);
+
+  {
+    SCOPED_TRACE("no spill");
+    const auto result =
+        AssertQueryBuilder(plan)
+            .config(core::QueryConfig::kOrderByStableSortEnabled, true)
+            .copyResults(pool_.get());
+    velox::test::assertEqualVectors(expected, result);
+  }
+
+  {
+    SCOPED_TRACE("spill");
+    auto spillDirectory = TempDirectoryPath::create();
+    TestScopedSpillInjection scopedSpillInjection(100);
+    std::shared_ptr<Task> task;
+    const auto result =
+        AssertQueryBuilder(plan)
+            .spillDirectory(spillDirectory->getPath())
+            .config(core::QueryConfig::kSpillEnabled, true)
+            .config(core::QueryConfig::kOrderBySpillEnabled, true)
+            .config(core::QueryConfig::kOrderByStableSortEnabled, true)
+            .copyResults(pool_.get(), task);
+    velox::test::assertEqualVectors(expected, result);
+    ASSERT_GT(
+        exec::PlanNodeStats::extract(task->taskStats(), orderByNodeId)
+            .spilledRows,
+        0);
+  }
 }
 
 DEBUG_ONLY_TEST_F(OrderByTest, reclaimDuringInputProcessing) {

@@ -32,6 +32,8 @@ class SortOutputSpiller;
 /// limit.
 class SortBuffer {
  public:
+  /// If 'stableSort' is true, rows with equal sorting keys are output in their
+  /// input order, also when the buffer spills.
   SortBuffer(
       const RowTypePtr& input,
       const std::vector<column_index_t>& sortColumnIndices,
@@ -39,6 +41,7 @@ class SortBuffer {
       velox::memory::MemoryPool* pool,
       tsan_atomic<bool>* nonReclaimableSection,
       common::PrefixSortConfig prefixSortConfig,
+      bool stableSort,
       const common::SpillConfig* spillConfig = nullptr,
       exec::SpillStats* spillStats = nullptr);
 
@@ -130,6 +133,13 @@ class SortBuffer {
 
   const RowTypePtr input_;
 
+  // If true, 'data_' stores the input position of each row as a hidden BIGINT
+  // sorting key after the sort columns. Sorting and spill merging compare it
+  // last, so rows with equal sort column values keep their input order.
+  const bool stableSort_;
+
+  // The compare flags of the sort columns, then of the input position if
+  // 'stableSort_' is true.
   const std::vector<CompareFlags> sortCompareFlags_;
 
   velox::memory::MemoryPool* const pool_;
@@ -163,7 +173,8 @@ class SortBuffer {
   std::vector<char*, memory::StlAllocator<char*>> sortedRows_;
 
   // The data type of the rows stored in 'data_' and spilled on disk. The
-  // sort key columns are stored first then the non-sorted data columns.
+  // sort key columns are stored first, then the input position if
+  // 'stableSort_' is true, then the non-sorted data columns.
   RowTypePtr spillerStoreType_;
 
   std::unique_ptr<SortInputSpiller> inputSpiller_;
