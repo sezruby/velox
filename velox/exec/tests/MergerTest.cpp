@@ -56,6 +56,7 @@ class MergerTest : public OperatorTestBase {
         pool_.get(),
         &nonReclaimableSection_,
         common::PrefixSortConfig{},
+        /*stableSort=*/false,
         nullptr,
         nullptr);
     for (const auto& vector : vectors) {
@@ -133,6 +134,7 @@ class MergerTest : public OperatorTestBase {
         pool_.get(),
         &nonReclaimableSection_,
         common::PrefixSortConfig{},
+        /*stableSort=*/false,
         nullptr,
         nullptr);
     for (const auto& vector : flatInputs) {

@@ -685,6 +685,20 @@ class QueryConfig {
       true,
       "Enable order-by spilling. Requires spill_enabled.")
 
+  /// If true, OrderBy outputs rows with equal sorting keys in their input
+  /// order, also when it spills. Each row then stores its input position as a
+  /// hidden last sorting key, which takes 8 more bytes per row, and OrderBy
+  /// sorts in memory with timsort instead of prefix sort. Timsort is faster
+  /// when most rows are already in order, for example when most rows have the
+  /// same keys, and slower on keys in random order.
+  VELOX_QUERY_CONFIG(
+      kOrderByStableSortEnabled,
+      orderByStableSortEnabled,
+      "order_by_stable_sort_enabled",
+      bool,
+      false,
+      "Keep rows with equal sorting keys in input order in OrderBy.")
+
   /// Window spilling flag, only applies if "spill_enabled" flag is set.
   VELOX_QUERY_CONFIG(
       kWindowSpillEnabled,

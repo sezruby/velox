@@ -52,6 +52,7 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
         pool_.get(),
         &nonReclaimableSection_,
         common::PrefixSortConfig{},
+        /*stableSort=*/false,
         nullptr,
         nullptr);
     for (const auto& vector : vectors) {
@@ -180,6 +181,7 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
         pool_.get(),
         &nonReclaimableSection_,
         common::PrefixSortConfig{},
+        /*stableSort=*/false,
         nullptr,
         nullptr);
     for (const auto& vector : vectors) {

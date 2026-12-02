@@ -261,6 +261,13 @@ Generic Configuration
      - integer
      - 16
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
+   * - order_by_stable_sort_enabled
+     - bool
+     - false
+     - If true, OrderBy outputs rows with equal sorting keys in their input order, also when it spills. Each row then
+       stores its input position as a hidden last sorting key, which takes 8 more bytes per row, and OrderBy sorts in
+       memory with timsort instead of prefix sort. Timsort is faster when most rows are already in order, for example
+       when most rows have the same keys, and slower on keys in random order.
    * - shuffle_compression_codec
      - string
      - none

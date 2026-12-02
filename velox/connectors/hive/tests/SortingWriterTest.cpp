@@ -122,7 +122,8 @@ class SortingWriterTest : public testing::Test,
         sortCompareFlags,
         pool_.get(),
         &nonReclaimableSection_,
-        prefixSortConfig);
+        prefixSortConfig,
+        /*stableSort=*/false);
   }
 
   RowVectorPtr createTestData(uint64_t numRows = 1000) {
@@ -164,7 +165,8 @@ class SortingWriterTest : public testing::Test,
         sortCompareFlags,
         pool_.get(),
         &nonReclaimableSection_,
-        prefixSortConfig);
+        prefixSortConfig,
+        /*stableSort=*/false);
   }
 
   RowVectorPtr makeKeyedBatch(const std::vector<KeyedRow>& rows) {

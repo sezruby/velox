@@ -175,7 +175,8 @@ TEST_P(SortBufferTest, singleKey) {
         testData.sortCompareFlags,
         pool_.get(),
         &nonReclaimableSection_,
-        prefixSortConfig_);
+        prefixSortConfig_,
+        /*stableSort=*/false);
 
     sortBuffer->addInput(data);
     sortBuffer->noMoreInput();
@@ -212,7 +213,8 @@ TEST_P(SortBufferTest, multipleKeys) {
       sortCompareFlags_,
       pool_.get(),
       &nonReclaimableSection_,
-      prefixSortConfig_);
+      prefixSortConfig_,
+      /*stableSort=*/false);
 
   RowVectorPtr data = makeRowVector(
       {makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 8, 10, 12, 15}),
@@ -344,7 +346,8 @@ TEST_P(SortBufferTest, presortedInput) {
         compareFlags,
         pool_.get(),
         &nonReclaimableSection_,
-        prefixSortConfig_);
+        prefixSortConfig_,
+        /*stableSort=*/false);
     // c0 is the input position.
     for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
       const vector_size_t numRows = std::min(kBatchSize, kNumRows - offset);
@@ -436,7 +439,8 @@ TEST_P(SortBufferTest, randomData) {
         testData.sortCompareFlags,
         pool_.get(),
         &nonReclaimableSection_,
-        prefixSortConfig_);
+        prefixSortConfig_,
+        /*stableSort=*/false);
 
     std::vector<RowVectorPtr> inputVectors;
     inputVectors.reserve(3);
@@ -473,6 +477,115 @@ TEST_P(SortBufferTest, randomData) {
         outputs,
         testData.sortColumnIndices);
     statWriter_.clear();
+  }
+}
+
+TEST_P(SortBufferTest, stableSort) {
+  // 'c0' and 'c1' have few distinct values, so most rows tie on them. 'c2' is
+  // the input position, which shows the order of the tied rows.
+  constexpr vector_size_t kNumRows{4'000};
+  constexpr vector_size_t kBatchSize{1'000};
+  const auto input = makeRowVector(
+      {"c0", "c1", "c2"},
+      {makeFlatVector<int32_t>(
+           kNumRows, [](auto row) { return row % 3; }, nullEvery(7)),
+       makeFlatVector<std::string>(
+           kNumRows,
+           [](auto row) { return row % 2 == 0 ? "a" : "b"; },
+           nullEvery(11)),
+       makeFlatVector<int64_t>(kNumRows, [](auto row) { return row; })});
+  const std::vector<column_index_t> sortColumnIndices{0, 1};
+  const std::vector<CompareFlags> sortCompareFlags{
+      {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue},
+      {false, false, false, CompareFlags::NullHandlingMode::kNullAsValue}};
+
+  std::vector<vector_size_t> expectedOrder(kNumRows);
+  std::iota(expectedOrder.begin(), expectedOrder.end(), 0);
+  std::stable_sort(
+      expectedOrder.begin(),
+      expectedOrder.end(),
+      [&](vector_size_t left, vector_size_t right) {
+        for (auto i = 0; i < sortColumnIndices.size(); ++i) {
+          const auto& column = input->childAt(sortColumnIndices[i]);
+          const auto result =
+              column->compare(column.get(), left, right, sortCompareFlags[i])
+                  .value();
+          if (result != 0) {
+            return result < 0;
+          }
+        }
+        return false;
+      });
+  const auto expected = wrapInDictionary(makeIndices(expectedOrder), input);
+
+  struct {
+    bool spillInput;
+    bool spillOutput;
+
+    std::string debugString() const {
+      return fmt::format(
+          "spillInput:{}, spillOutput:{}", spillInput, spillOutput);
+    }
+  } testSettings[] = {
+      {false, false}, {true, false}, {false, true}, {true, true}};
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto spillDirectory = TempDirectoryPath::create();
+    // Spills each input in sorted runs of 300 rows and merges at most 2 spill
+    // files at a time, so the tied rows come from many runs and merge rounds.
+    const auto spillConfig = common::SpillConfig(
+        [&]() -> const std::string& { return spillDirectory->getPath(); },
+        [&](uint64_t) {},
+        "0.0.0",
+        0,
+        0,
+        1 << 20,
+        executor_.get(),
+        5,
+        10,
+        0,
+        0,
+        0,
+        300,
+        0,
+        "none",
+        2,
+        spillPrefixSortConfig_);
+    exec::SpillStats spillStats;
+    auto sortBuffer = std::make_unique<SortBuffer>(
+        input->rowType(),
+        sortColumnIndices,
+        sortCompareFlags,
+        pool_.get(),
+        &nonReclaimableSection_,
+        prefixSortConfig_,
+        /*stableSort=*/true,
+        &spillConfig,
+        &spillStats);
+
+    for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
+      sortBuffer->addInput(input->slice(offset, kBatchSize));
+      if (testData.spillInput) {
+        sortBuffer->spill();
+      }
+    }
+    sortBuffer->noMoreInput();
+
+    // Reads the output in batches that don't line up with the input batches.
+    vector_size_t numOutputRows{0};
+    while (const auto output = sortBuffer->getOutput(333)) {
+      velox::test::assertEqualVectors(
+          expected->slice(numOutputRows, output->size()), output);
+      const bool firstOutput{numOutputRows == 0};
+      numOutputRows += output->size();
+      if (testData.spillOutput && firstOutput) {
+        sortBuffer->spill();
+      }
+    }
+    ASSERT_EQ(numOutputRows, kNumRows);
+    ASSERT_EQ(
+        spillStats.empty(), !testData.spillInput && !testData.spillOutput);
   }
 }
 
@@ -534,6 +647,7 @@ TEST_P(SortBufferTest, batchOutput) {
         pool_.get(),
         &nonReclaimableSection_,
         prefixSortConfig_,
+        /*stableSort=*/false,
         testData.triggerSpill ? &spillConfig : nullptr,
         &spillStats);
     ASSERT_EQ(sortBuffer->canSpill(), testData.triggerSpill);
@@ -598,6 +712,7 @@ TEST_P(SortBufferTest, releaseAfterOutput) {
       pool_.get(),
       &nonReclaimableSection_,
       prefixSortConfig_,
+      /*stableSort=*/false,
       nullptr,
       &spillStats);
 
@@ -629,6 +744,7 @@ TEST_P(SortBufferTest, releaseAfterOutputKeepsOutputReadable) {
       pool_.get(),
       &nonReclaimableSection_,
       prefixSortConfig_,
+      /*stableSort=*/false,
       nullptr,
       &spillStats);
 
@@ -718,6 +834,7 @@ TEST_P(SortBufferTest, spill) {
         pool_.get(),
         &nonReclaimableSection_,
         prefixSortConfig_,
+        /*stableSort=*/false,
         testData.spillEnabled ? &spillConfig : nullptr,
         &spillStats);
 
@@ -794,6 +911,7 @@ TEST_P(SortBufferTest, noRowPointerIndexDuringInput) {
       pool_.get(),
       &nonReclaimableSection_,
       prefixSortConfig_,
+      /*stableSort=*/false,
       /*spillConfig=*/nullptr,
       &spillStats);
 
@@ -820,6 +938,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringInput) {
       pool_.get(),
       &nonReclaimableSection_,
       prefixSortConfig_,
+      /*stableSort=*/false,
       &spillConfig,
       &spillStats);
 
@@ -875,6 +994,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringOutput) {
       pool_.get(),
       &nonReclaimableSection_,
       prefixSortConfig_,
+      /*stableSort=*/false,
       &spillConfig,
       &spillStats);
 
@@ -926,6 +1046,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySortGetOutput) {
         pool_.get(),
         &nonReclaimableSection_,
         prefixSortConfig_,
+        /*stableSort=*/false,
         spillEnabled ? &spillConfig : nullptr,
         &spillStats);
     VectorFuzzer fuzzer({.vectorSize = 1024}, fuzzerPool_.get());
@@ -985,6 +1106,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySort) {
         pool_.get(),
         &nonReclaimableSection_,
         prefixSortConfig_,
+        /*stableSort=*/false,
         spillEnabled ? &spillConfig : nullptr,
         &spillStats);
 
@@ -1027,6 +1149,7 @@ TEST_P(SortBufferTest, emptySpill) {
         pool_.get(),
         &nonReclaimableSection_,
         prefixSortConfig_,
+        /*stableSort=*/false,
         &spillConfig,
         &spillStats);
 

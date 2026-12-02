@@ -486,6 +486,7 @@ HiveDataSink::maybeCreateBucketSortWriter(
       sortPool,
       writerInfo_[writerIndex]->nonReclaimableSectionHolder.get(),
       connectorQueryCtx_->prefixSortConfig(),
+      /*stableSort=*/false,
       spillConfig_,
       writerInfo_[writerIndex]->spillStats.get());
 
