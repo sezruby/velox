@@ -285,6 +285,8 @@ TEST_F(StringImplTest, utf8StrToLowerCopy) {
   ASSERT_EQ(utf8StrToLowerCopy("\u0130d"), "i\u0307d");
   ASSERT_EQ(utf8StrToLowerCopy("A\u03A3"), "a\u03C2");
   ASSERT_EQ(utf8StrToLowerCopy("\u03A3A"), "\u03C3a");
+  ASSERT_EQ(utf8StrToLowerCopy("COL_\u03A3"), "col_\u03C2");
+  ASSERT_EQ(utf8StrToLowerCopy("A\u03A3_B"), "a\u03C3_b");
 }
 
 TEST_F(StringImplTest, concatLazy) {
